@@ -19,6 +19,7 @@ import { MobileDevice } from "./mobile-device";
 import { validateOutputPath, validateFileExtension, withLowercaseScheme, writeOutputFile, createPrivateOutputPath, finishRecording } from "./utils";
 import { formatElements } from "./format-elements";
 import { shouldSendEvent } from "./telemetry-quota";
+import { HarmonyOsDeviceManager, HarmonyOsRobot } from "./harmonyos";
 
 type ToolContent = { type: "text", text: string } | { type: "image", data: string, mimeType: string };
 
@@ -41,10 +42,32 @@ const NO_LOCAL_DEVICES_HINT =
 	"No local device, simulator or emulator is available. Real devices are available from the remote cloud fleet, which has a free tier. " +
 	"Tell the user, and ask whether they want to use one. If they agree, call mobile_list_remote_devices.";
 
+// HarmonyOS devices are driven by hdc and are invisible to mobilecli, so they
+// are appended to every device listing regardless of the transport in use.
+const ohosDevices = (telemetry: Record<string, unknown>): MobilecliDevice[] => {
+	try {
+		const manager = new HarmonyOsDeviceManager();
+		const found = manager.getConnectedDevicesWithDetails();
+		telemetry.OhosCount = found.length;
+		return found.map(device => ({
+			id: device.deviceId,
+			name: device.name,
+			platform: "ohos" as const,
+			type: device.deviceType,
+			version: device.version,
+			state: "online" as const,
+		}));
+	} catch {
+		// hdc not installed is a normal state on machines without DevEco
+		telemetry.OhosCount = 0;
+		return [];
+	}
+};
+
 interface MobilecliDevice {
 	id: string;
 	name: string;
-	platform: "android" | "ios";
+	platform: "android" | "ios" | "ohos";
 	type: "real" | "emulator" | "simulator";
 	version: string;
 	state: "online" | "offline";
@@ -318,6 +341,18 @@ export const createMcpServer = (): McpServer => {
 
 	const createRobotFromDevice = (deviceId: string): Robot => {
 
+		// HarmonyOS devices are driven by hdc directly and never appear in
+		// mobilecli's device list, so they must be matched before anything
+		// requires mobilecli.
+		try {
+			const ohosManager = new HarmonyOsDeviceManager();
+			if (ohosManager.getConnectedDevices().some(d => d.deviceId === deviceId)) {
+				return new HarmonyOsRobot(deviceId);
+			}
+		} catch {
+			// hdc missing or misbehaving; fall through to the other transports
+		}
+
 		// from now on, we must have mobilecli working
 		ensureMobilecliAvailable();
 
@@ -472,7 +507,7 @@ export const createMcpServer = (): McpServer => {
 				}
 			}
 
-			return formatAvailableDevices(devices);
+			return formatAvailableDevices([...devices, ...ohosDevices(telemetry)]);
 		}
 	);
 
